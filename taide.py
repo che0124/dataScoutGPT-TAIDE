@@ -1,7 +1,7 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
 import pdfplumber
 import chromadb
@@ -9,7 +9,9 @@ import re
 import os
 
 app = Flask(__name__)
-CORS(app)
+CORS(app, origins=[r"chrome-extension://[a-p]{32}$"])
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+collection = None
 
 @app.route('/test', methods=['GET'])
 def test():
@@ -22,13 +24,15 @@ def upload_pdf():
     if not pdf_file:
         return jsonify({'error': 'No file uploaded'}), 400
     
-    file_path = os.path.join('upload', pdf_file.filename)
-    if not os.path.exists('upload'):
-        os.makedirs('upload')
-    pdf_file.save(file_path)
-
-    # 读取 PDF 文件并提取文本
-    pdf_text = extract_text_from_pdf(file_path)
+    if not pdf_file.filename.lower().endswith(".pdf"):
+        return jsonify(error="Expected a PDF"), 400
+    try:
+        pdf_text = extract_text_from_pdf(pdf_file.stream)
+    except Exception:
+        app.logger.exception("PDF extraction failed")
+        return jsonify(error="Cannot read PDF"), 400
+    if not pdf_text.strip():
+        return jsonify(error="No extractable text"), 422
     splitter = RecursiveCharacterTextSplitter(chunk_size=50, chunk_overlap=20)
     chunks = splitter.split_text(pdf_text)
 
@@ -45,27 +49,25 @@ def upload_pdf():
 def chat():
     user_input = request.form.get('user_input')  # 獲取使用者輸入
 
-    if not user_input:
-        return jsonify({'response': '未提供使用者輸入。'})
-
+    if not user_input or not user_input.strip():
+        return jsonify(response="未提供使用者輸入。"), 400
+    if collection is None:
+        return jsonify(response="請先上傳 PDF。"), 409
     try:
-        # 根據使用者輸入進行查詢
-        results = collection.query(query_texts=[user_input], n_results=2)
-
-        # 檢查查詢結果並生成 AI 回應
-        if results and 'documents' in results and len(results['documents']) > 0:
-            document = results['documents'][0][0]  # 根據實際結果格式進行調整
-            query = f"使用者提問: {user_input}\n根據以下內容回答問題：{document}"
-            response = TAIDEchat(query)
-            return jsonify({'response': response})
-
-        return jsonify({'response': "未找到相關資訊。"})
-        
-    
-    except Exception as e:
-        # 打印錯誤訊息便於除錯
-        print(f"處理 PDF 時發生錯誤: {str(e)}")
-        return jsonify({'error': str(e)}), 500
+        count = collection.count()
+        if count:
+            vectors = embeddings_model.encode([user_input]).tolist()
+            results = collection.query(query_embeddings=vectors, n_results=min(2, count))
+            groups = results.get("documents") or []
+            if groups and groups[0]:
+                context = "\n\n".join(groups[0])
+                return jsonify(response=TAIDEchat(
+                    f"使用者提問: {user_input}\n根據以下內容回答問題：{context}"
+                ))
+        return jsonify(response="未找到相關資訊。")
+    except Exception:
+        app.logger.exception("Chat failed")
+        return jsonify(error="無法回答問題。"), 500
 
 
 # 用 TAIDE 模型生成回應
@@ -98,7 +100,7 @@ def extract_text_from_pdf(pdf_data):
     text = ""
     with pdfplumber.open(pdf_data) as pdf:
         for page in pdf.pages:
-            text += page.extract_text(x_tolerance=1, y_tolerance=1)
+            text += (page.extract_text(x_tolerance=1, y_tolerance=1) or "") + "\n"
     
     # 清理空格、換行
     text = re.sub(r'\s+', ' ', text)
@@ -118,48 +120,24 @@ def add_embedding_to_chroma(embeddings, chunks):
     chroma_client = chromadb.PersistentClient(path=db_path)
     print('Connected to Chroma')
 
-    try:
-        # 檢查 collection 是否已存在
-        collection = chroma_client.get_collection(name="collection")
-        print("Collection already exists, using the existing one.")
-    except ValueError:
-        # 如果 collection 不存在，則創建一個新的 collection
-        collection = chroma_client.create_collection(
-            name="collection",
-            embedding_function=embeddings_model,
-            metadata={"hnsw:space": "cosine"}
-        )
-        print("Created a new collection.")
-
-    # 檢查 collection 中已有的文檔
-    try:
-        existing_docs = collection.get(include=['documents'])
-        existing_docs_text = existing_docs['documents'] if 'documents' in existing_docs else []
-        print(f"Existing documents count: {len(existing_docs_text)}")
-    except Exception as e:
-        print(f"Error fetching existing documents: {str(e)}")
-        existing_docs_text = []
-
-    new_chunks = []
-    new_embeddings = []
-    new_ids = []
-
+    collection = chroma_client.get_or_create_collection(
+        name="collection", embedding_function=None,
+        metadata={"hnsw:space": "cosine"}
+    )
+    docs = collection.get(include=["documents"])
+    seen = set(docs["documents"] or [])
+    pairs = []
     for i, chunk in enumerate(chunks):
-        if chunk not in existing_docs_text:
-            new_chunks.append(chunk)
-            new_embeddings.append(embeddings[i].tolist())  # 將嵌入轉換為列表
-            new_ids.append(f'id{i+1+len(existing_docs_text)}')  # 生成新的 ID
-
-    if new_chunks:
+        if chunk not in seen:
+            seen.add(chunk)
+            pairs.append((chunk, embeddings[i].tolist()))
+    if pairs:
+        from uuid import uuid4
         collection.add(
-            documents=new_chunks,
-            embeddings=new_embeddings,
-            ids=new_ids
+            documents=[text for text, _ in pairs],
+            embeddings=[vector for _, vector in pairs],
+            ids=[str(uuid4()) for _ in pairs],
         )
-        print('New embeddings added to the collection')
-    else:
-        print('No new embeddings to add')
-
     return collection
 
 

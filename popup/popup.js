@@ -18,12 +18,8 @@ async function sendMessage() {
       body: formData,
     });
 
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
-    }
-
     const data = await response.json();
-    displayResponse(data.response);
+    displayResponse(data.response || data.error || '伺服器未回傳內容');
   } catch (error) {
     console.error('Error:', error);
     displayResponse(`Error: Unable to fetch response from server. ${error.message}`);
@@ -51,12 +47,12 @@ function uploadPDF() {
     if (data.message) {
       document.getElementById('uploadStatus').innerText = 'PDF 上傳成功';
     } else {
-      document.getElementById('uploadStatus').innerText = `PDF 上傳失败: ${data.message}`;
+      document.getElementById('uploadStatus').innerText = `PDF 上傳失敗: ${data.error || '無法讀取文件'}`;
     }
   })
   .catch(error => {
     console.error('Error:', error);
-    document.getElementById('uploadStatus').innerText = `PDF 上傳失败 ${error.message}`;
+    document.getElementById('uploadStatus').innerText = `PDF 上傳失敗 ${error.message}`;
   });
 }
 

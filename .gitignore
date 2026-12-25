@@ -1,1 +1,5 @@
 Embedding_DB.db
+.venv/
+__pycache__/
+upload/
+.env

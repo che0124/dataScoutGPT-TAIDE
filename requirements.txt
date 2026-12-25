@@ -1,0 +1,11 @@
+Flask
+flask-cors
+transformers>=4.41,<5
+torch
+accelerate
+sentencepiece
+bitsandbytes
+langchain-text-splitters
+sentence-transformers
+pdfplumber
+chromadb
